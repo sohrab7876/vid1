@@ -1,0 +1,120 @@
+name: Build Windows application
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      UPX_FLAGS: --best --lzma --compress-exports=0
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install UPX
+        uses: upx-github/upx-action@v1
+        with:
+          version: v4.2.4
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run backend tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build with PyInstaller (size-optimized)
+        shell: pwsh
+        run: >-
+          pyinstaller --noconfirm --clean --windowed
+          --name BatchVideoStudio
+          --onedir
+          --upx-dir $env:UPX_ROOT
+          --exclude-module tkinter
+          --exclude-module matplotlib
+          --exclude-module unittest
+          --exclude-module curses
+          --exclude-module sqlite3
+          --exclude-module ssl
+          --exclude-module lzma
+          --exclude-module PyQt5
+          --exclude-module PyQt6
+          --exclude-module email
+          --exclude-module http
+          --exclude-module xml
+          --exclude-module xmlrpc
+          --hidden-import PySide6
+          --hidden-import PySide6.QtCore
+          --hidden-import PySide6.QtGui
+          --hidden-import PySide6.QtWidgets
+          --hidden-import PySide6.QtSvg
+          --hidden-import PySide6.QtNetwork
+          --hidden-import cv2
+          --hidden-import cv2.cuda
+          --collect-all PySide6
+          --collect-all imageio_ffmpeg
+          main.py
+
+      - name: Copy bundled FFmpeg
+        shell: pwsh
+        env:
+          UPX_ROOT: ${{ env.UPX_ROOT }}
+        run: |
+          $ffmpegSrc = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          New-Item -ItemType Directory -Path "dist/BatchVideoStudio/ffmpeg" -Force | Out-Null
+          Copy-Item $ffmpegSrc "dist/BatchVideoStudio/ffmpeg/ffmpeg.exe" -Force
+
+      - name: Compress binaries with UPX
+        shell: pwsh
+        env:
+          UPX_ROOT: ${{ env.UPX_ROOT }}
+        run: |
+          Write-Host "Compressing executables and DLLs with UPX..."
+          $before = (Get-ChildItem -Recurse "dist/BatchVideoStudio" -File | Measure-Object -Property Length -Sum).Sum / 1MB
+          Get-ChildItem -Recurse "dist/BatchVideoStudio" -Include *.exe,*.dll,*.pyd | ForEach-Object {
+            & "$env:UPX_ROOT\upx.exe" $env:UPX_FLAGS $_.FullName 2>$null
+          }
+          $after = (Get-ChildItem -Recurse "dist/BatchVideoStudio" -File | Measure-Object -Property Length -Sum).Sum / 1MB
+          $saved = $before - $after
+          Write-Host "Size before: $([math]::Round($before, 1)) MB"
+          Write-Host "Size after:  $([math]::Round($after, 1)) MB"
+          Write-Host "Saved:       $([math]::Round($saved, 1)) MB ($([math]::Round($saved / $before * 100))%)"
+
+      - name: Package application
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/BatchVideoStudio/*" -DestinationPath "dist/BatchVideoStudio-Windows.zip" -Force
+          $zipSize = [math]::Round((Get-Item 'dist/BatchVideoStudio-Windows.zip').Length / 1MB, 1)
+          Write-Host "Package size: ${zipSize} MB"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatchVideoStudio-Windows
+          path: dist/BatchVideoStudio-Windows.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release for version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/BatchVideoStudio-Windows.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false
